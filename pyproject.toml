@@ -1,0 +1,40 @@
+[project]
+name = "livekit-faster-whisper-stt"
+version = "0.1.0"
+description = "LiveKit Agent with Faster-Whisper STT integration"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "livekit-agents>=0.12.0",
+    "livekit-plugins-silero>=0.7.0",
+    "faster-whisper>=1.0.0",
+    "numpy>=1.24.0",
+    "python-dotenv>=1.0.0",
+    "indextts",
+    "gradio>=5.45.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.uv.workspace]
+members = [
+    "libs/index-tts",
+]
+
+[tool.uv.sources]
+indextts = { workspace = true, editable = true }

@@ -1,0 +1,3 @@
+[submodule "libs/index-tts"]
+	path = libs/index-tts
+	url = https://github.com/index-tts/index-tts
