@@ -24,62 +24,89 @@ load_dotenv(env_path)
 
 from livekit import rtc
 from livekit.agents import (
-    Agent,
-    AgentSession,
     JobContext,
     JobProcess,
     WorkerOptions,
     cli,
-    RoomInputOptions,
 )
+from livekit.agents.pipeline import VoicePipelineAgent
 from livekit.plugins import silero
 
 from src.stt import FasterWhisperSTT
+from src.tts import IndexTTSTTS
 
 # 設定 logging
 logging.basicConfig(level=logging.INFO)
+# 關閉第三方套件的 DEBUG 日誌
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+logging.getLogger("numba").setLevel(logging.WARNING)
+logging.getLogger("matplotlib").setLevel(logging.WARNING)
+logging.getLogger("torio").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-class VoiceAgent(Agent):
+def _create_echo_llm():
     """
-    使用 Faster-Whisper STT 的語音助手。
-
-    此 Agent 會：
-    1. 使用 Silero VAD 偵測語音起止
-    2. 在靜音時觸發 Faster-Whisper 進行批次轉譯
-    3. 將轉譯結果輸出到日誌 (可擴展為 LLM 處理)
+    建立簡單的回音 LLM (用於測試)
     """
+    from livekit.agents import llm
+    from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 
-    def __init__(self) -> None:
-        super().__init__(
-            instructions="""
-            你是一個語音助手。
-            請仔細聆聽使用者的語音輸入，並提供適當的回應。
-            """,
-        )
+    class EchoLLM(llm.LLM):
+        """簡單的回音 LLM，將使用者輸入原樣返回"""
 
-    async def on_enter(self) -> None:
-        """當 Agent 進入房間時呼叫。"""
-        logger.info("Agent entered the room")
+        def __init__(self):
+            super().__init__()
 
-    async def on_user_turn_completed(
-        self,
-        turn_ctx,
-        new_message,
-    ) -> None:
-        """
-        當使用者完成一輪說話時呼叫。
+        def chat(
+            self,
+            *,
+            chat_ctx: llm.ChatContext,
+            fnc_ctx=None,
+            conn_options=DEFAULT_API_CONNECT_OPTIONS,
+            **kwargs,
+        ) -> "llm.LLMStream":
+            return _EchoLLMStream(
+                chat_ctx=chat_ctx,
+                fnc_ctx=fnc_ctx,
+                conn_options=conn_options,
+            )
 
-        Args:
-            turn_ctx: Turn context
-            new_message: 使用者的訊息
-        """
-        if new_message and new_message.text_content:
-            logger.info(f"User said: {new_message.text_content}")
-            # 這裡可以加入 LLM 處理邏輯
-            # response = await llm.generate(new_message.text_content)
-            # await self.say(response)
+    class _EchoLLMStream(llm.LLMStream):
+        def __init__(self, chat_ctx: llm.ChatContext, fnc_ctx, conn_options):
+            super().__init__(
+                llm=EchoLLM(),
+                chat_ctx=chat_ctx,
+                fnc_ctx=fnc_ctx,
+                conn_options=conn_options,
+            )
+
+        async def aclose(self):
+            pass
+
+        async def _run(self):
+            # 取得最後一則使用者訊息
+            user_msg = None
+            for msg in reversed(self._chat_ctx.messages):
+                if msg.role == "user":
+                    user_msg = msg.content
+                    break
+
+            if user_msg:
+                response = f"您剛才說：{user_msg}"
+                self._event_ch.send_nowait(
+                    llm.ChatChunk(
+                        request_id="echo-llm",
+                        choices=[
+                            llm.Choice(
+                                delta=llm.ChoiceDelta(content=response, role="assistant"),
+                                index=0,
+                            )
+                        ]
+                    )
+                )
+
+    return EchoLLM()
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -93,40 +120,53 @@ async def entrypoint(ctx: JobContext) -> None:
     # 連接到房間
     await ctx.connect()
 
-    logger.info("Connected to room, starting agent session")
+    logger.info("Connected to room, starting voice assistant")
 
-    # 建立 Agent Session
-    # 注意：因為 FasterWhisperSTT.streaming=False，
-    # 框架會自動使用 StreamAdapter 包裝它
-    session = AgentSession(
-        stt=FasterWhisperSTT(
-            model_size="large-v3",      # 可選: tiny, base, small, medium, large-v2, large-v3
-            device="cuda",           # 可選: cpu, cuda
-            compute_type="float32",    # 可選: int8, float16, float32
-            language="zh",          # 預設語言
-        ),
-        vad=silero.VAD.load(
-            min_speech_duration=0.1,    # 最短語音長度 (秒)
-            min_silence_duration=0.5,   # 靜音多久視為語句結束 (秒)
-        ),
-        # 如果需要 LLM 和 TTS，可以在這裡加入：
-        # llm=openai.LLM(),
-        # tts=openai.TTS(),
+    # 使用預載入的模型（如果可用）
+    # 如果 prewarm 沒有執行，則建立新實例（fallback）
+    stt_instance = ctx.proc.userdata.get("stt")
+    if stt_instance is None:
+        logger.warning("STT not prewarmed, loading now (will cause delay)...")
+        stt_instance = FasterWhisperSTT(
+            model_size="large-v3",
+            device="cuda",
+            compute_type="float16",  # 使用 float16 加速
+            language="zh",
+            beam_size=1,  # 使用 greedy decoding 加速
+        )
+
+    tts_instance = ctx.proc.userdata.get("tts")
+    if tts_instance is None:
+        logger.warning("TTS not prewarmed, loading now (will cause delay)...")
+        tts_instance = IndexTTSTTS(
+            version="v2",
+            ref_audio_path="libs/index-tts/examples/Joneshong.wav",
+            device="cuda",
+            use_fp16=True,
+            segmentation_method="token",
+        )
+
+    vad_instance = ctx.proc.userdata.get("vad")
+    if vad_instance is None:
+        logger.warning("VAD not prewarmed, loading now...")
+        vad_instance = silero.VAD.load(
+            min_speech_duration=0.1,
+            min_silence_duration=0.5,
+        )
+
+    # 建立 VoicePipelineAgent
+    # 新版 API 將所有元件整合在一起
+    assistant = VoicePipelineAgent(
+        vad=vad_instance,
+        stt=stt_instance,
+        llm=_create_echo_llm(),  # 使用簡單的回音 LLM
+        tts=tts_instance,
     )
 
-    # 啟動 Agent
-    agent = VoiceAgent()
+    # 啟動 assistant
+    assistant.start(ctx.room)
 
-    # 開始 session，自動接收房間音訊
-    await session.start(
-        room=ctx.room,
-        agent=agent,
-        room_input_options=RoomInputOptions(
-            # 自動訂閱音訊
-        ),
-    )
-
-    logger.info("Agent session started")
+    logger.info("Voice assistant started")
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -136,9 +176,39 @@ def prewarm(proc: JobProcess) -> None:
     可用於預載入模型等耗時操作。
     """
     try:
+        # 1. 預載入 Silero VAD
         logger.info("Prewarming: Loading Silero VAD model...")
         proc.userdata["vad"] = silero.VAD.load()
         logger.info("Prewarming: Silero VAD loaded successfully")
+
+        # 2. 預載入 FasterWhisper STT
+        logger.info("Prewarming: Loading FasterWhisper STT model...")
+        stt_instance = FasterWhisperSTT(
+            model_size="large-v3",
+            device="cuda",
+            compute_type="float16",  # 使用 float16 加速推理 (相比 float32 快 2-3 倍)
+            language="zh",
+            beam_size=1,  # 使用 greedy decoding 加速 (相比 beam_size=5 快約 5 倍)
+        )
+        # 觸發模型載入
+        _ = stt_instance._ensure_model()
+        proc.userdata["stt"] = stt_instance
+        logger.info("Prewarming: FasterWhisper STT loaded successfully")
+
+        # 3. 預載入 IndexTTS
+        logger.info("Prewarming: Loading IndexTTS model...")
+        tts_instance = IndexTTSTTS(
+            version="v2",
+            ref_audio_path="libs/index-tts/examples/Joneshong.wav",
+            device="cuda",
+            use_fp16=True,
+            segmentation_method="token",
+        )
+        # 觸發模型載入
+        _ = tts_instance._ensure_model()
+        proc.userdata["tts"] = tts_instance
+        logger.info("Prewarming: IndexTTS loaded successfully")
+
     except Exception as e:
         logger.error(f"Prewarming failed: {e}", exc_info=True)
         raise
@@ -149,5 +219,7 @@ if __name__ == "__main__":
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
+            num_idle_processes=1,  # 至少要有 1 個 idle process 才會執行 prewarm
+            initialize_process_timeout=60.0,  # 增加至 60 秒以容納 IndexTTS v2 載入時間 (~20s)
         ),
     )

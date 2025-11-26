@@ -1,7 +1,7 @@
 [project]
-name = "livekit-faster-whisper-stt"
+name = "livekit-agent-locally"
 version = "0.1.0"
-description = "LiveKit Agent with Faster-Whisper STT integration"
+description = "LiveKit Agent with Faster-Whisper STT and Index-TTS TTS integration"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -12,6 +12,11 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "indextts",
     "gradio>=5.45.0",
+    # IndexTTS TTS 依賴
+    "torch>=2.0.0",
+    "pyrubberband>=0.3.0",  # 可選: 語速控制
+    "librosa>=0.10.0",      # 可選: 音訊處理
+    "opencc-python-reimplemented>=0.1.7",  # 繁簡轉換
 ]
 
 [project.optional-dependencies]
@@ -38,3 +43,14 @@ members = [
 
 [tool.uv.sources]
 indextts = { workspace = true, editable = true }
+
+[tool.uv]
+# 強制覆蓋依賴版本以解決相容性問題
+# 1. protobuf: livekit 需要 >=4.21，但 descript-audiotools 要求 <3.20
+# 2. tensorboard: 舊版 2.9.1 的 protobuf 檔案與 protobuf 4.x 不相容，需升級至 2.15+
+# 3. accelerate: 1.8.1 與 torch 2.8 的 meta tensor 處理有 bug，使用 0.30.0（穩定版本）
+override-dependencies = [
+    "protobuf>=4.21.0,<6.0.0",
+    "tensorboard>=2.15.0",
+    "accelerate==0.30.0",
+]
