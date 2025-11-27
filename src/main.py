@@ -1,8 +1,17 @@
 """
-LiveKit Agent with Faster-Whisper STT
+LiveKit Agent with Faster-Whisper STT and IndexTTS
 
-此模組展示如何將 FasterWhisperSTT 整合到 LiveKit Agent 中。
-使用 StreamAdapter + Silero VAD 實現偽串流語音辨識。
+此模組展示如何將 FasterWhisperSTT 和 IndexTTS 整合到 LiveKit Agent 中。
+使用 Silero VAD 進行語音活動檢測，IndexTTS v1.5 提供中文 TTS。
+
+IndexTTS 變速功能:
+    pre_speed_factor:  參考音檔預加速 (TTS 模仿的速度)
+    post_speed_factor: 播放後製加速 (DSP 時間拉伸)
+
+簡繁轉換保險 (使用 OpenCC):
+    STT 辨識結果 → LLM 輸入：強制簡轉繁 (s2t)
+    LLM 輸出結果 → TTS 輸入：強制簡轉繁 (s2t)
+    確保語音識別和 LLM 產生的簡體字正確轉換為繁體字
 
 Usage:
     python -m src.main dev
@@ -11,6 +20,9 @@ Environment Variables (從 .env 載入):
     LIVEKIT_URL: LiveKit 伺服器 URL
     LIVEKIT_API_KEY: API Key
     LIVEKIT_API_SECRET: API Secret
+
+Dependencies:
+    pip install opencc-python-reimplemented  # 簡繁轉換
 """
 
 import logging
@@ -27,13 +39,46 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     WorkerOptions,
+    WorkerOptions,
     cli,
+    tts,
 )
 from livekit.agents.pipeline import VoicePipelineAgent
 from livekit.plugins import silero
 
 from src.stt import FasterWhisperSTT
 from src.tts import IndexTTSTTS
+
+# OpenCC 用於簡繁轉換
+try:
+    import opencc
+    s2t_converter = opencc.OpenCC('s2t')  # 簡體轉繁體
+    logger_opencc = logging.getLogger(__name__)
+    logger_opencc.info("OpenCC s2t converter initialized successfully")
+except ImportError:
+    s2t_converter = None
+    logger_opencc = logging.getLogger(__name__)
+    logger_opencc.warning("OpenCC not available, simplified-to-traditional conversion will be disabled")
+
+
+def s2t_convert(text: str) -> str:
+    """
+    簡體轉繁體轉換
+
+    Args:
+        text: 輸入文字（可能包含簡體中文）
+
+    Returns:
+        繁體中文文字
+    """
+    if s2t_converter is None:
+        return text
+
+    try:
+        return s2t_converter.convert(text)
+    except Exception as e:
+        logger_opencc.warning(f"s2t conversion failed: {e}, using original text")
+        return text
 
 # 設定 logging
 logging.basicConfig(level=logging.INFO)
@@ -45,15 +90,51 @@ logging.getLogger("torio").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def _create_stt_instance():
+    """建立 FasterWhisper STT 實例（統一配置）"""
+    return FasterWhisperSTT(
+        model_size="turbo",  # tiny, base, small, medium, large, large-v3, turbo
+        device="cuda",
+        compute_type="float16",  # float32, float16, int8, int8_float16
+        language="zh",
+        beam_size=1,  # 使用 greedy decoding 加速
+    )
+
+
+def _create_tts_instance():
+    """建立 IndexTTS 實例（統一配置）"""
+    return IndexTTSTTS(
+        version="v1",  # "v1" 或 "v2"
+        ref_audio_path="libs/index-tts/examples/阿璋.wav",
+        device="cuda",
+        use_fp16=True,
+        # 串流參數 (統一的參數名稱，v1/v2 通用):
+        max_text_tokens_per_segment=20,  # 進一步降低以確保更頻繁的 chunk 發送（原 30）
+        # 變速參數 (可選):
+        pre_speed_factor=1.2,   # 參考音檔加速 1.2x (TTS 會模仿更快的語速)
+        post_speed_factor=1.0,  # 播放時減速 1.0x (稍微放慢以提高清晰度)
+    )
+
+
+def _create_vad_instance():
+    """建立 Silero VAD 實例（統一配置）"""
+    return silero.VAD.load(
+        min_speech_duration=0.3,  # 提高至 0.3 秒，過濾短暫噪音（原 0.1）
+        min_silence_duration=0.8,  # 提高至 0.8 秒，確保語音結束（原 0.5）
+        # 這些參數會讓 VAD 更保守，減少誤觸發
+    )
+
+
 def _create_echo_llm():
     """
     建立簡單的回音 LLM (用於測試)
+    包含 STT→LLM 和 LLM→TTS 的簡繁轉換保險
     """
     from livekit.agents import llm
     from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 
     class EchoLLM(llm.LLM):
-        """簡單的回音 LLM，將使用者輸入原樣返回"""
+        """簡單的回音 LLM，將使用者輸入原樣返回（附帶簡繁轉換）"""
 
         def __init__(self):
             super().__init__()
@@ -93,13 +174,21 @@ def _create_echo_llm():
                     break
 
             if user_msg:
-                response = f"您剛才說：{user_msg}"
+                # 【保險 1】STT 辨識結果 → LLM 輸入：強制簡轉繁
+                user_msg_traditional = s2t_convert(user_msg)
+
+                # 生成 LLM 回應
+                response = f"您剛才說：{user_msg_traditional}"
+
+                # 【保險 2】LLM 輸出 → TTS 輸入：強制簡轉繁
+                response_traditional = s2t_convert(response)
+
                 self._event_ch.send_nowait(
                     llm.ChatChunk(
                         request_id="echo-llm",
                         choices=[
                             llm.Choice(
-                                delta=llm.ChoiceDelta(content=response, role="assistant"),
+                                delta=llm.ChoiceDelta(content=response_traditional, role="assistant"),
                                 index=0,
                             )
                         ]
@@ -127,40 +216,30 @@ async def entrypoint(ctx: JobContext) -> None:
     stt_instance = ctx.proc.userdata.get("stt")
     if stt_instance is None:
         logger.warning("STT not prewarmed, loading now (will cause delay)...")
-        stt_instance = FasterWhisperSTT(
-            model_size="large-v3",
-            device="cuda",
-            compute_type="float16",  # 使用 float16 加速
-            language="zh",
-            beam_size=1,  # 使用 greedy decoding 加速
-        )
+        stt_instance = _create_stt_instance()
 
     tts_instance = ctx.proc.userdata.get("tts")
     if tts_instance is None:
         logger.warning("TTS not prewarmed, loading now (will cause delay)...")
-        tts_instance = IndexTTSTTS(
-            version="v2",
-            ref_audio_path="libs/index-tts/examples/Joneshong.wav",
-            device="cuda",
-            use_fp16=True,
-            segmentation_method="token",
-        )
+        tts_instance = _create_tts_instance()
 
     vad_instance = ctx.proc.userdata.get("vad")
     if vad_instance is None:
         logger.warning("VAD not prewarmed, loading now...")
-        vad_instance = silero.VAD.load(
-            min_speech_duration=0.1,
-            min_silence_duration=0.5,
-        )
+        vad_instance = _create_vad_instance()
 
     # 建立 VoicePipelineAgent
     # 新版 API 將所有元件整合在一起
+
+    # IndexTTS v1.5 使用 infer_stream() 方法實現串流合成
+    # 不需要額外的 StreamAdapter（basic.SentenceTokenizer 不支持中文）
+    # 直接使用 IndexTTS 的 stream() 方法實現串流合成
+
     assistant = VoicePipelineAgent(
         vad=vad_instance,
         stt=stt_instance,
         llm=_create_echo_llm(),  # 使用簡單的回音 LLM
-        tts=tts_instance,
+        tts=tts_instance,        # 直接使用 IndexTTS（已支持串流）
     )
 
     # 啟動 assistant
@@ -178,18 +257,12 @@ def prewarm(proc: JobProcess) -> None:
     try:
         # 1. 預載入 Silero VAD
         logger.info("Prewarming: Loading Silero VAD model...")
-        proc.userdata["vad"] = silero.VAD.load()
+        proc.userdata["vad"] = _create_vad_instance()
         logger.info("Prewarming: Silero VAD loaded successfully")
 
         # 2. 預載入 FasterWhisper STT
         logger.info("Prewarming: Loading FasterWhisper STT model...")
-        stt_instance = FasterWhisperSTT(
-            model_size="large-v3",
-            device="cuda",
-            compute_type="float16",  # 使用 float16 加速推理 (相比 float32 快 2-3 倍)
-            language="zh",
-            beam_size=1,  # 使用 greedy decoding 加速 (相比 beam_size=5 快約 5 倍)
-        )
+        stt_instance = _create_stt_instance()
         # 觸發模型載入
         _ = stt_instance._ensure_model()
         proc.userdata["stt"] = stt_instance
@@ -197,13 +270,7 @@ def prewarm(proc: JobProcess) -> None:
 
         # 3. 預載入 IndexTTS
         logger.info("Prewarming: Loading IndexTTS model...")
-        tts_instance = IndexTTSTTS(
-            version="v2",
-            ref_audio_path="libs/index-tts/examples/Joneshong.wav",
-            device="cuda",
-            use_fp16=True,
-            segmentation_method="token",
-        )
+        tts_instance = _create_tts_instance()
         # 觸發模型載入
         _ = tts_instance._ensure_model()
         proc.userdata["tts"] = tts_instance

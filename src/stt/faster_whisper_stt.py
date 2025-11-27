@@ -56,8 +56,8 @@ class FasterWhisperSTT(stt.STT):
         self,
         *,
         model_size: str = "base",
-        device: str = "cpu",
-        compute_type: str = "int8",
+        device: str = "cuda",
+        compute_type: str = "float16",
         language: str = "zh",
         beam_size: int = 5,
         num_workers: int = 1,
@@ -155,6 +155,13 @@ class FasterWhisperSTT(stt.STT):
                 beam_size=self._beam_size,
                 vad_filter=False,  # VAD 已由 StreamAdapter/Silero 處理
                 without_timestamps=True,  # 不需要時間戳記，加速處理
+                initial_prompt=f"這是繁體中文的應用場景，語言永遠只有繁體中文，強制把語言轉換成繁體中文。",
+                # 防止幻覺的關鍵參數
+                temperature=0.0,  # 使用 0.0 獲得最確定的結果（降低隨機性）
+                condition_on_previous_text=False,  # 不依賴前文，避免累積錯誤
+                no_speech_threshold=0.8,  # 提高閾值，更嚴格判斷是否有語音（原 0.6）
+                compression_ratio_threshold=2.4,  # 壓縮率閾值，過濾重複文字
+                log_prob_threshold=-1.0,  # 對數概率閾值，過濾低信心結果
             )
             # segments 是 generator，需要消耗它
             text_parts = [segment.text for segment in segments]

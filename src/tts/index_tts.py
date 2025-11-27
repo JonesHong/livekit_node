@@ -51,15 +51,16 @@ class IndexTTSTTS(tts.TTS):
     def __init__(
         self,
         *,
-        version: str = "v2",              # "v1" 或 "v2"
-        model_dir: Optional[str] = None,  # 模型路徑
-        ref_audio_path: str,               # 參考音訊路徑 (必須)
-        device: str = "cuda",              # "cpu" 或 "cuda"
-        use_fp16: bool = True,             # 是否使用半精度
-        use_simplification: bool = True,   # 自動繁簡轉換
-        segmentation_method: str = "token", # v2: "token" 或 "word"
-        max_tokens_per_segment: int = 68,  # token 切分參數
-        pre_speed_factor: float = 1.0,     # 參考音檔變速 (1.0 = 不變速)
+        version: str = "v1",                        # "v1" 或 "v2" (預設使用 v1.5 以獲得更快速度)
+        model_dir: Optional[str] = None,            # 模型路徑
+        ref_audio_path: str,                        # 參考音訊路徑 (必須)
+        device: str = "cuda",                       # "cpu" 或 "cuda"
+        use_fp16: bool = True,                      # 是否使用半精度
+        use_simplification: bool = True,            # 自動繁簡轉換
+        segmentation_method: str = "token",         # "token" 或 "word" (v2 專用)
+        max_text_tokens_per_segment: int = 25,      # 統一參數名稱 (v1/v2 通用)
+        pre_speed_factor: float = 1.0,              # [預處理] 參考音檔加速倍率 (TTS生成前先加速參考音檔)
+        post_speed_factor: float = 1.0,             # [後處理] 播放加速倍率 (生成後才加速音頻)
     ):
         # 版本驗證
         if version not in ["v1", "v2"]:
@@ -88,8 +89,9 @@ class IndexTTSTTS(tts.TTS):
         self._use_fp16 = use_fp16
         self._use_simplification = use_simplification
         self._segmentation_method = segmentation_method
-        self._max_tokens = max_tokens_per_segment
+        self._max_text_tokens_per_segment = max_text_tokens_per_segment  # 統一參數名稱
         self._pre_speed_factor = pre_speed_factor
+        self._post_speed_factor = post_speed_factor
 
         # 懶加載模型 (參考 FasterWhisperSTT 模式)
         self._model = None
@@ -97,6 +99,10 @@ class IndexTTSTTS(tts.TTS):
 
         # 繁簡轉換器 (懶加載)
         self._cc = None
+
+        # 預處理後的參考音檔路徑 (如果有變速則為臨時檔案)
+        self._processed_ref_audio_path = None
+        self._temp_ref_file = None
 
         logger.info(
             f"IndexTTSTTS initialized: version={version}, "
@@ -172,22 +178,108 @@ class IndexTTSTTS(tts.TTS):
             return cc.convert(text)
         return text
 
+    def _apply_time_stretch(self, audio: np.ndarray, sample_rate: int, speed_factor: float) -> np.ndarray:
+        """
+        音訊變速處理 (統一的 time stretch 實作)
+
+        Args:
+            audio: 音訊數據 (NumPy array, float32 or int16)
+            sample_rate: 採樣率
+            speed_factor: 變速倍率 (>1.0 加速, <1.0 減速)
+
+        Returns:
+            變速後的音訊數據 (保持輸入格式)
+        """
+        if abs(speed_factor - 1.0) < 0.01:
+            return audio  # 不需要變速
+
+        try:
+            # 確保是 float32 格式
+            input_dtype = audio.dtype
+            if input_dtype == np.int16:
+                audio_float = audio.astype(np.float32) / 32767.0
+            else:
+                audio_float = audio.astype(np.float32)
+
+            # 優先使用 pyrubberband (音質更好)
+            try:
+                import pyrubberband as pyrb
+                audio_stretched = pyrb.time_stretch(
+                    audio_float,
+                    sample_rate,
+                    speed_factor,
+                    rbargs={'-c': 6}  # Crispness 6 for speech
+                )
+            except ImportError:
+                # 降級使用 librosa
+                import librosa
+                audio_stretched = librosa.effects.time_stretch(
+                    audio_float,
+                    rate=speed_factor
+                )
+
+            # 轉換回原始格式
+            if input_dtype == np.int16:
+                return np.clip(audio_stretched * 32767.0, -32767.0, 32767.0).astype(np.int16)
+            else:
+                return audio_stretched.astype(input_dtype)
+
+        except Exception as e:
+            logger.warning(f"Time stretch failed (factor={speed_factor}): {e}, using original audio")
+            return audio
+
     def _process_ref_audio_speed(self) -> str:
         """
         處理參考音訊變速 (階段 1: 預處理)
 
         如果 pre_speed_factor != 1.0，則:
         1. 讀取原始參考音訊
-        2. 使用 time stretch 變速
+        2. 使用統一的 time stretch 方法變速
         3. 儲存到臨時檔案
         4. 返回臨時檔案路徑
 
         Returns:
             實際使用的參考音訊路徑
         """
-        # TODO: 實作變速邏輯 (可選功能)
-        # 目前直接返回原始路徑
-        return self._ref_audio_path
+        # 如果已經處理過，直接返回
+        if self._processed_ref_audio_path is not None:
+            return self._processed_ref_audio_path
+
+        # 如果不需要變速，直接返回原始路徑
+        if abs(self._pre_speed_factor - 1.0) < 0.01:
+            self._processed_ref_audio_path = self._ref_audio_path
+            return self._ref_audio_path
+
+        logger.info(f"Applying pre-speed factor {self._pre_speed_factor}x to reference audio...")
+
+        try:
+            import tempfile
+            import soundfile as sf
+
+            # 1. 讀取原始參考音檔
+            audio, sample_rate = sf.read(self._ref_audio_path)
+            if len(audio.shape) > 1:
+                audio = np.mean(audio, axis=1)  # 轉單聲道
+
+            # 2. 使用統一的變速方法
+            audio_fast = self._apply_time_stretch(audio, sample_rate, self._pre_speed_factor)
+
+            # 3. 寫入暫存檔 (delete=False 讓 TTS 可以讀取)
+            tf = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+            sf.write(tf.name, audio_fast, sample_rate)
+            tf.close()
+
+            self._temp_ref_file = tf
+            self._processed_ref_audio_path = tf.name
+
+            logger.info(f"Pre-speed processing complete: {tf.name}")
+            return tf.name
+
+        except Exception as e:
+            logger.error(f"Pre-speed processing failed: {e}", exc_info=True)
+            # 如果失敗，回退到原始音檔
+            self._processed_ref_audio_path = self._ref_audio_path
+            return self._ref_audio_path
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -199,10 +291,37 @@ class IndexTTSTTS(tts.TTS):
         """
         同步合成方法 (LiveKit TTS 介面要求)
 
-        Note: 此方法為相容性實作，實際串流生成由 stream() 方法處理
+        直接使用 IndexTTS 串流生成（無需 StreamAdapter）
+        IndexTTS v2 會自動處理 token 分段（max_tokens_per_segment=68）
         """
-        # 建立 stream 並返回
-        return self.stream()
+        # 創建一個 stream 實例
+        stream = self.stream()
+        # 推送文本並標記結束（一次性處理）
+        stream.push_text(text)
+        stream.end_input()
+        # 返回 stream（它是 ChunkedStream 的子類）
+        return stream
+
+    async def aclose(self) -> None:
+        """清理資源，包括臨時參考音檔"""
+        # 清理暫存檔
+        if self._temp_ref_file is not None:
+            try:
+                if not self._temp_ref_file.closed:
+                    self._temp_ref_file.close()
+
+                if os.path.exists(self._temp_ref_file.name):
+                    os.remove(self._temp_ref_file.name)
+                    logger.info(f"Cleaned up temporary reference audio: {self._temp_ref_file.name}")
+            except Exception as e:
+                logger.warning(f"Failed to clean up temporary file: {e}")
+            finally:
+                self._temp_ref_file = None
+                self._processed_ref_audio_path = None
+
+        # 關閉執行緒池
+        if self._executor:
+            self._executor.shutdown(wait=True)
 
 
 class IndexTTSSynthesizeStream(tts.SynthesizeStream):
@@ -230,37 +349,37 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
 
     def push_text(self, text: str):
         """
-        接收要合成的文字。
+        接收要合成的文字（LiveKit TTS 介面方法）
 
-        策略: 累積文本到緩衝區，等待 flush() 觸發生成。
+        重要：此方法由 LiveKit 框架調用，我們不應直接使用。
+        在新的實作中，文本會自動通過 _input_ch 傳遞到 _run()。
         """
-        if self._closed:
-            logger.warning("Cannot push text to closed stream")
-            return
+        # 這個方法由父類 SynthesizeStream 處理（tts.py:367-378）
+        # 父類會將文本發送到 _input_ch，我們的 _run() 從那裡讀取
+        self._mark_started()  # 標記開始時間（用於 metrics）
+        super().push_text(text)  # 調用父類實作
+        logger.debug(f"Text pushed to input channel: {text[:50]}...")
 
-        if not text.strip():
-            return
-
-        self._buffer.append(text)
-        logger.debug(f"Buffered text: {text[:50]}...")
-
-    async def flush(self):
+    async def _process_and_synthesize(self):
         """
-        處理緩衝的文字並生成音訊。
+        處理緩衝的文字並生成音訊（內部方法）
 
-        這是核心方法，會:
+        這是核心方法，由 _run() 調用，會:
         1. 合併緩衝區文本
         2. 調用 IndexTTS 生成音訊
-        3. 轉換格式並發送 SynthesizedAudio 事件
+        3. 轉換格式並發送 SynthesizedAudio 事件到 _event_ch
+
+        注意：每次調用處理一個段（segment）
         """
         if self._closed or not self._buffer:
+            logger.debug("Processing skipped: stream closed or no buffered text")
             return
 
         # 合併文本
         full_text = " ".join(self._buffer)
         self._buffer.clear()
 
-        logger.info(f"Flushing TTS: {len(full_text)} chars")
+        logger.info(f"Processing TTS segment {self._segment_counter + 1}: {len(full_text)} chars")
 
         # 文本預處理
         processed_text = self._tts._convert_text(full_text)
@@ -271,28 +390,24 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         # 準備參考音訊
         ref_audio_path = self._tts._process_ref_audio_speed()
 
-        # 非阻塞生成 (關鍵: 使用 run_in_executor)
+        # 非阻塞生成 (關鍵: 在執行緒池中創建生成器，但不等待完成)
         loop = asyncio.get_running_loop()
 
-        # 建立生成器 (在執行緒池中執行)
-        def create_generator():
-            if self._tts._version == "v2":
-                return self._create_v2_generator(model, ref_audio_path, processed_text)
-            else:
-                return model.infer_stream(ref_audio_path, processed_text, verbose=False)
+        # 建立生成器 (統一方法)
+        generator = self._create_generator(model, ref_audio_path, processed_text)
 
-        generator = await loop.run_in_executor(
-            self._tts._executor,
-            create_generator
-        )
-
-        # 迭代音訊片段
+        # 迭代音訊片段並直接發送
         chunk_id = 0
+        import time
+        last_chunk_time = time.time()
+        
         async for audio_chunk in self._iterate_generator(generator):
             if self._closed:
                 break
 
             chunk_id += 1
+            current_time = time.time()
+            time_since_last = current_time - last_chunk_time
 
             # 轉換格式: Tensor → NumPy → int16 PCM
             audio_data = self._convert_audio_chunk(audio_chunk)
@@ -309,52 +424,90 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
             )
 
             # 發送合成音訊事件
+            # 注意：StreamAdapter 會處理 is_final，這裡我們只需發送數據
             synthesized = tts.SynthesizedAudio(
                 frame=frame,
                 request_id=f"{self._segment_counter}",
                 segment_id=f"{self._segment_counter}_{chunk_id}",
-                delta_text="",  # IndexTTS 不提供對應文本
+                delta_text="",
                 is_final=False
             )
-
+            
             self._event_ch.send_nowait(synthesized)
-            logger.debug(f"Sent audio chunk {chunk_id}: {len(audio_data)} bytes")
+            logger.debug(
+                f"Sent audio chunk {chunk_id}: {len(audio_data)} bytes "
+                f"(gap: {time_since_last:.2f}s)"
+            )
+            last_chunk_time = current_time
 
-        # 發送最終片段標記
+        # 發送最終片段標記 (StreamAdapter 可能需要這個來知道流何時結束)
         self._segment_counter += 1
+        logger.info(f"Completed sending audio frames for segment {self._segment_counter}")
 
-    def _create_v2_generator(self, model, ref_audio_path: str, text: str):
-        """建立 V2 生成器 (在執行緒池中呼叫)"""
-        kwargs = {
-            "spk_audio_prompt": ref_audio_path,
-            "text": text,
-            "output_path": None,
-            "stream_return": True,
-            "interval_silence": 150,
-            "verbose": False,
-            "use_emo_text": False,
-            "emo_vector": None
-        }
+    def _create_generator(self, model, ref_audio_path: str, text: str):
+        """
+        建立 TTS 生成器 (V1/V2 統一介面)
 
-        if self._tts._segmentation_method == "token":
-            kwargs["max_text_tokens_per_segment"] = self._tts._max_tokens
+        Args:
+            model: IndexTTS 模型實例
+            ref_audio_path: 參考音檔路徑
+            text: 待合成文字
 
-        return model.infer(**kwargs)
+        Returns:
+            生成器物件
+        """
+        if self._tts._version == "v2":
+            # V2 使用 infer() 方法
+            kwargs = {
+                "spk_audio_prompt": ref_audio_path,
+                "text": text,
+                "output_path": None,
+                "stream_return": True,
+                "interval_silence": 150,
+                "verbose": False,
+                "use_emo_text": False,
+                "emo_vector": None
+            }
+
+            # 統一使用 max_text_tokens_per_segment 參數
+            if self._tts._segmentation_method == "token":
+                kwargs["max_text_tokens_per_segment"] = self._tts._max_text_tokens_per_segment
+
+            return model.infer(**kwargs)
+        else:
+            # V1 使用 infer_stream() 方法
+            return model.infer_stream(
+                ref_audio_path,
+                text,
+                verbose=True,
+                max_text_tokens_per_segment=self._tts._max_text_tokens_per_segment
+            )
 
     async def _iterate_generator(self, generator):
         """將同步生成器轉為異步迭代器"""
         loop = asyncio.get_running_loop()
+
+        def safe_next(gen):
+            """安全的 next() 包裝，避免 StopIteration 傳遞到 Future"""
+            try:
+                return next(gen)
+            except StopIteration:
+                return None  # 返回 None 表示結束
 
         while True:
             try:
                 # 在執行緒池中獲取下一個片段
                 chunk = await loop.run_in_executor(
                     self._tts._executor,
-                    lambda: next(generator)
+                    safe_next,
+                    generator
                 )
+                
+                # None 表示生成器已結束
+                if chunk is None:
+                    break
+                    
                 yield chunk
-            except StopIteration:
-                break
             except Exception as e:
                 logger.error(f"Error in TTS generation: {e}", exc_info=True)
                 break
@@ -363,7 +516,11 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         """
         轉換音訊格式: Torch Tensor → int16 PCM bytes
 
-        參考 test_streaming.py:406-408
+        包含後處理變速 (如果 post_speed_factor != 1.0)
+
+        Index TTS 輸出格式：
+        - v1/v2: torch.clamp(32767 * wav, -32767.0, 32767.0) (已經是 int16 範圍)
+        - 所以直接轉換為 int16 即可，不需要再次正規化
         """
         try:
             # 處理列表格式
@@ -372,24 +529,34 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
                     return None
                 audio_chunk = torch.cat(audio_chunk, dim=-1)
 
-            # Tensor → NumPy
-            audio_np = audio_chunk.cpu().numpy().squeeze()
+            # Tensor → NumPy (int16 範圍)
+            audio_np = audio_chunk.cpu().numpy().squeeze().astype(np.int16)
 
-            # 正規化到 [-1, 1]
-            audio_normalized = audio_np.astype(np.float32) / 32767.0
+            # [後處理] 播放加速 (使用統一的變速方法)
+            audio_np = self._tts._apply_time_stretch(
+                audio_np,
+                self._tts.sample_rate,
+                self._tts._post_speed_factor
+            )
 
-            # 轉回 int16 PCM
-            audio_int16 = (audio_normalized * 32767.0).astype(np.int16)
-
-            return audio_int16.tobytes()
+            return audio_np.tobytes()
 
         except Exception as e:
             logger.error(f"Audio conversion failed: {e}", exc_info=True)
             return None
 
     def end_input(self):
-        """標記輸入結束"""
-        logger.debug("End of input")
+        """
+        標記輸入結束（LiveKit TTS 介面方法）
+
+        此方法由父類 SynthesizeStream 處理（tts.py:390-393）
+        父類會執行 flush() 並關閉 _input_ch，觸發 _run() 完成處理
+        """
+        # 不需要額外的 _input_ended 標誌
+        # 父類會調用 flush() 並關閉 _input_ch
+        # 我們的 _run() 會從 _input_ch 的關閉狀態知道輸入已結束
+        super().end_input()  # 調用父類實作
+        logger.debug("End of input signal sent to input channel")
 
     async def aclose(self):
         """關閉 stream 並清理資源"""
@@ -401,7 +568,41 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         """
         SynthesizeStream 的主迴圈 (抽象方法實作)
 
-        Note: IndexTTS 使用主動推送模式 (push_text + flush)，
-        不需要背景迴圈，所以這個方法為空實作
+        正確的串流處理模式（遵循 LiveKit 官方規則）:
+        1. 從 _input_ch 讀取輸入（文本或 flush 信號）
+        2. 累積文本直到收到 flush 信號
+        3. 處理累積的文本並生成音頻幀
+        4. 當 _input_ch 關閉時（end_input() 被調用），完成處理並返回
+
+        關鍵：_run() 在返回前會確保所有音頻幀都已發送到 _event_ch，
+        LiveKit 框架會自動在 _run() 完成後關閉 _event_ch (tts.py:271)
         """
-        pass
+        logger.debug("TTS stream _run() started")
+
+        try:
+            # 主迴圈：從 input channel 讀取並處理
+            async for item in self._input_ch:
+                # 檢查是否為 flush 信號
+                if isinstance(item, self._FlushSentinel):
+                    # Flush 信號：處理累積的文本並生成音頻
+                    if self._buffer and not self._closed:
+                        logger.debug(f"Flush signal received, processing {len(self._buffer)} buffered items")
+                        await self._process_and_synthesize()
+                    else:
+                        logger.debug("Flush signal received but no text to process")
+                else:
+                    # 文本輸入：添加到緩衝區
+                    self._buffer.append(item)
+                    logger.debug(f"Buffered text: '{item}' (total: {len(self._buffer)} items)")
+
+            # _input_ch 已關閉（end_input() 被調用）
+            # 處理任何剩餘的緩衝文本
+            if self._buffer and not self._closed:
+                logger.debug(f"Input ended, processing final {len(self._buffer)} buffered items")
+                await self._process_and_synthesize()
+
+        except Exception as e:
+            logger.error(f"Error in TTS stream _run(): {e}", exc_info=True)
+            raise
+        finally:
+            logger.debug("TTS stream _run() finished - all audio frames sent")
