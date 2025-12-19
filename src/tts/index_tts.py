@@ -31,7 +31,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch  # 必須在 runtime_setup 之後導入
 from livekit.agents import tts, DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
-from livekit import rtc
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +345,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         self._buffer = []  # 文本緩衝區
         self._closed = False
         self._segment_counter = 0
+        self._request_id = f"index-tts-{id(self)}"
 
     def push_text(self, text: str):
         """
@@ -360,14 +360,14 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         super().push_text(text)  # 調用父類實作
         logger.debug(f"Text pushed to input channel: {text[:50]}...")
 
-    async def _process_and_synthesize(self):
+    async def _process_and_synthesize(self, output_emitter):
         """
         處理緩衝的文字並生成音訊（內部方法）
 
         這是核心方法，由 _run() 調用，會:
         1. 合併緩衝區文本
         2. 調用 IndexTTS 生成音訊
-        3. 轉換格式並發送 SynthesizedAudio 事件到 _event_ch
+        3. 轉換格式並透過 output_emitter 推送音訊資料
 
         注意：每次調用處理一個段（segment）
         """
@@ -390,11 +390,11 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         # 準備參考音訊
         ref_audio_path = self._tts._process_ref_audio_speed()
 
-        # 非阻塞生成 (關鍵: 在執行緒池中創建生成器，但不等待完成)
-        loop = asyncio.get_running_loop()
-
         # 建立生成器 (統一方法)
         generator = self._create_generator(model, ref_audio_path, processed_text)
+
+        segment_id = f"{self._segment_counter}"
+        output_emitter.start_segment(segment_id=segment_id)
 
         # 迭代音訊片段並直接發送
         chunk_id = 0
@@ -415,25 +415,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
             if audio_data is None or len(audio_data) < 100:
                 continue  # 跳過過短片段
 
-            # 建立 AudioFrame
-            frame = rtc.AudioFrame(
-                data=audio_data,
-                sample_rate=self._tts.sample_rate,
-                num_channels=1,
-                samples_per_channel=len(audio_data) // 2  # 16-bit = 2 bytes
-            )
-
-            # 發送合成音訊事件
-            # 注意：StreamAdapter 會處理 is_final，這裡我們只需發送數據
-            synthesized = tts.SynthesizedAudio(
-                frame=frame,
-                request_id=f"{self._segment_counter}",
-                segment_id=f"{self._segment_counter}_{chunk_id}",
-                delta_text="",
-                is_final=False
-            )
-            
-            self._event_ch.send_nowait(synthesized)
+            output_emitter.push(audio_data)
             logger.debug(
                 f"Sent audio chunk {chunk_id}: {len(audio_data)} bytes "
                 f"(gap: {time_since_last:.2f}s)"
@@ -441,6 +423,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
             last_chunk_time = current_time
 
         # 發送最終片段標記 (StreamAdapter 可能需要這個來知道流何時結束)
+        output_emitter.end_segment()
         self._segment_counter += 1
         logger.info(f"Completed sending audio frames for segment {self._segment_counter}")
 
@@ -564,7 +547,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         self._buffer.clear()
         logger.debug("Stream closed")
 
-    async def _run(self):
+    async def _run(self, output_emitter):
         """
         SynthesizeStream 的主迴圈 (抽象方法實作)
 
@@ -580,6 +563,14 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
         logger.debug("TTS stream _run() started")
 
         try:
+            output_emitter.initialize(
+                request_id=self._request_id,
+                sample_rate=self._tts.sample_rate,
+                num_channels=self._tts.num_channels,
+                mime_type="audio/pcm",
+                stream=True,
+            )
+
             # 主迴圈：從 input channel 讀取並處理
             async for item in self._input_ch:
                 # 檢查是否為 flush 信號
@@ -587,7 +578,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
                     # Flush 信號：處理累積的文本並生成音頻
                     if self._buffer and not self._closed:
                         logger.debug(f"Flush signal received, processing {len(self._buffer)} buffered items")
-                        await self._process_and_synthesize()
+                        await self._process_and_synthesize(output_emitter)
                     else:
                         logger.debug("Flush signal received but no text to process")
                 else:
@@ -599,7 +590,7 @@ class IndexTTSSynthesizeStream(tts.SynthesizeStream):
             # 處理任何剩餘的緩衝文本
             if self._buffer and not self._closed:
                 logger.debug(f"Input ended, processing final {len(self._buffer)} buffered items")
-                await self._process_and_synthesize()
+                await self._process_and_synthesize(output_emitter)
 
         except Exception as e:
             logger.error(f"Error in TTS stream _run(): {e}", exc_info=True)

@@ -19,7 +19,22 @@ LiveKit Agent 整合本地端 STT (Faster-Whisper) 和 TTS (IndexTTS) 實作。
 
 ## 安裝
 
+建議使用 `uv`（會自動處理本機 `libs/index-tts` workspace 依賴）：
+
 ```bash
+uv sync
+```
+
+如果需要 dev 依賴：
+
+```bash
+uv sync --extra dev
+```
+
+仍可用 pip（但必須先安裝本機 `indextts`）：
+
+```bash
+pip install -e libs/index-tts
 pip install -e .
 ```
 
@@ -42,7 +57,7 @@ LIVEKIT_API_SECRET=your-api-secret
 ## 執行
 
 ```bash
-python -m src.main dev
+uv run -m src.main dev
 ```
 
 ## 性能優化

@@ -34,16 +34,14 @@ from dotenv import load_dotenv
 env_path = Path(__file__).parent.parent / ".env"
 load_dotenv(env_path)
 
-from livekit import rtc
 from livekit.agents import (
+    Agent,
+    AgentSession,
     JobContext,
     JobProcess,
     WorkerOptions,
-    WorkerOptions,
     cli,
-    tts,
 )
-from livekit.agents.pipeline import VoicePipelineAgent
 from livekit.plugins import silero
 
 from src.stt import FasterWhisperSTT
@@ -131,7 +129,7 @@ def _create_echo_llm():
     包含 STT→LLM 和 LLM→TTS 的簡繁轉換保險
     """
     from livekit.agents import llm
-    from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
+    from livekit.agents import DEFAULT_API_CONNECT_OPTIONS
 
     class EchoLLM(llm.LLM):
         """簡單的回音 LLM，將使用者輸入原樣返回（附帶簡繁轉換）"""
@@ -143,34 +141,42 @@ def _create_echo_llm():
             self,
             *,
             chat_ctx: llm.ChatContext,
-            fnc_ctx=None,
+            tools=None,
             conn_options=DEFAULT_API_CONNECT_OPTIONS,
+            parallel_tool_calls=None,
+            tool_choice=None,
+            extra_kwargs=None,
             **kwargs,
         ) -> "llm.LLMStream":
             return _EchoLLMStream(
+                llm=self,
                 chat_ctx=chat_ctx,
-                fnc_ctx=fnc_ctx,
+                tools=tools or [],
                 conn_options=conn_options,
             )
 
     class _EchoLLMStream(llm.LLMStream):
-        def __init__(self, chat_ctx: llm.ChatContext, fnc_ctx, conn_options):
+        def __init__(
+            self,
+            *,
+            llm: llm.LLM,
+            chat_ctx: llm.ChatContext,
+            tools: list,
+            conn_options,
+        ):
             super().__init__(
-                llm=EchoLLM(),
+                llm=llm,
                 chat_ctx=chat_ctx,
-                fnc_ctx=fnc_ctx,
+                tools=tools,
                 conn_options=conn_options,
             )
-
-        async def aclose(self):
-            pass
 
         async def _run(self):
             # 取得最後一則使用者訊息
             user_msg = None
-            for msg in reversed(self._chat_ctx.messages):
-                if msg.role == "user":
-                    user_msg = msg.content
+            for item in reversed(self._chat_ctx.items):
+                if isinstance(item, llm.ChatMessage) and item.role == "user":
+                    user_msg = item.text_content
                     break
 
             if user_msg:
@@ -185,13 +191,8 @@ def _create_echo_llm():
 
                 self._event_ch.send_nowait(
                     llm.ChatChunk(
-                        request_id="echo-llm",
-                        choices=[
-                            llm.Choice(
-                                delta=llm.ChoiceDelta(content=response_traditional, role="assistant"),
-                                index=0,
-                            )
-                        ]
+                        id="echo-llm",
+                        delta=llm.ChoiceDelta(content=response_traditional, role="assistant"),
                     )
                 )
 
@@ -204,12 +205,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     此函數會在每個新的 Job 開始時被呼叫。
     """
-    logger.info(f"Connecting to room: {ctx.room.name}")
-
-    # 連接到房間
-    await ctx.connect()
-
-    logger.info("Connected to room, starting voice assistant")
+    logger.info(f"Starting voice assistant for room: {ctx.room.name}")
 
     # 使用預載入的模型（如果可用）
     # 如果 prewarm 沒有執行，則建立新實例（fallback）
@@ -228,22 +224,19 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.warning("VAD not prewarmed, loading now...")
         vad_instance = _create_vad_instance()
 
-    # 建立 VoicePipelineAgent
-    # 新版 API 將所有元件整合在一起
-
-    # IndexTTS v1.5 使用 infer_stream() 方法實現串流合成
-    # 不需要額外的 StreamAdapter（basic.SentenceTokenizer 不支持中文）
-    # 直接使用 IndexTTS 的 stream() 方法實現串流合成
-
-    assistant = VoicePipelineAgent(
+    session = AgentSession(
         vad=vad_instance,
         stt=stt_instance,
         llm=_create_echo_llm(),  # 使用簡單的回音 LLM
         tts=tts_instance,        # 直接使用 IndexTTS（已支持串流）
     )
 
-    # 啟動 assistant
-    assistant.start(ctx.room)
+    agent = Agent(
+        instructions="你是一個語音助理，請清楚且簡短地回應使用者。",
+    )
+
+    # 啟動 session，RoomIO 會自動連線到 room
+    await session.start(agent, room=ctx.room)
 
     logger.info("Voice assistant started")
 
